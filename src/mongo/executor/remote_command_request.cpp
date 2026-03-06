@@ -42,6 +42,8 @@
 #include "mongo/bson/simple_bsonobj_comparator.h"
 #include "mongo/db/api_parameters.h"
 #include "mongo/db/operation_context.h"
+#include "mongo/db/service_context.h"
+#include "mongo/util/clock_source.h"
 #include "mongo/executor/remote_command_request.h"
 #include "mongo/platform/atomic_word.h"
 #include "mongo/platform/compiler.h"
@@ -92,6 +94,10 @@ RemoteCommandRequestBase::RemoteCommandRequestBase(RequestId requestId,
         if (auto maxTimeMSOpOnly = Milliseconds(maxTimeField);
             timeout == executor::RemoteCommandRequest::kNoTimeout || maxTimeMSOpOnly < timeout) {
             timeout = maxTimeMSOpOnly;
+            auto now = MONGO_likely(hasGlobalServiceContext())
+                ? getGlobalServiceContext()->getFastClockSource()->now()
+                : Date_t::now();
+            deadline = now + maxTimeMSOpOnly;
         }
     }
 
@@ -109,6 +115,15 @@ RemoteCommandRequestBase::RemoteCommandRequestBase(RequestId requestId,
     }
 
     _updateTimeoutFromOpCtxDeadline(opCtx);
+
+    // If we have a timeout but _updateTimeoutFromOpCtxDeadline didn't set a deadline,
+    // derive one from the timeout duration.
+    if (timeout != kNoTimeout && deadline == kNoDeadline) {
+        auto now = MONGO_likely(hasGlobalServiceContext())
+            ? getGlobalServiceContext()->getFastClockSource()->now()
+            : Date_t::now();
+        deadline = now + timeout;
+    }
 }
 
 RemoteCommandRequestBase::RemoteCommandRequestBase()
@@ -132,6 +147,7 @@ void RemoteCommandRequestBase::_updateTimeoutFromOpCtxDeadline(const OperationCo
     const auto opCtxTimeout = opCtx->getRemainingMaxTimeMillis();
     if (timeout == kNoTimeout || opCtxTimeout <= timeout) {
         timeout = opCtxTimeout;
+        deadline = opCtx->getDeadline();
         timeoutCode = opCtx->getTimeoutError();
 
         if (MONGO_unlikely(maxTimeNeverTimeOut.shouldFail())) {

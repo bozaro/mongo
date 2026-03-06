@@ -667,7 +667,7 @@ TEST_F(NetworkInterfaceTest, NoCustomCodeRequestTimeoutHit) {
     auto res = deferred.get();
 
     ASSERT(!res.isOK());
-    ASSERT_EQ(res.status.code(), ErrorCodes::PooledConnectionAcquisitionExceededTimeLimit);
+    ASSERT_EQ(res.status.code(), ErrorCodes::NetworkInterfaceExceededTimeLimit);
 }
 
 TEST_F(NetworkInterfaceTest, AsyncOpTimeout) {

@@ -54,3 +54,13 @@ server_parameters:
     cpp_varname: gSlowConnectionThresholdMillis
     default: 100
     redact: false
+
+  maxTimeMsLocalBufferTimeMillis:
+    description: >-
+      Extra local wait time in milliseconds to allow a remote node to return MaxTimeMSExpired
+      before the associated egress connection is canceled.
+    set_at: [startup, runtime]
+    cpp_vartype: AtomicWord<int>
+    cpp_varname: gMaxTimeMsLocalBufferTimeMillis
+    default: 50
+    redact: false

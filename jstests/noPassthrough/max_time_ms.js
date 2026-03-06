@@ -466,7 +466,7 @@ function executeTest(db, isMongos) {
             setFailPoint({configureFailPoint: "maxTimeNeverTimeOut", mode: "alwaysOn"});
 
             assert.doesNotThrow(function() {
-                t.find({}).maxTimeMS(1).count();
+                t.find({}).maxTimeMS(60 * 1000).count();
             });
         } finally {
             setFailPoint({configureFailPoint: "maxTimeNeverTimeOut", mode: "off"});

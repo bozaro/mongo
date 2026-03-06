@@ -415,6 +415,7 @@ mongo_cc_unit_test(
         "//src/mongo/executor:network_interface_mock_test.cpp",
         "//src/mongo/executor:network_interface_mock_test_fixture.cpp",
         "//src/mongo/executor:pinned_connection_task_executor_test.cpp",
+        "//src/mongo/executor:remote_command_request_test.cpp",
         "//src/mongo/executor:scoped_task_executor_test.cpp",
         "//src/mongo/executor:split_timer_test.cpp",
         "//src/mongo/executor:task_executor_cursor_test.cpp",

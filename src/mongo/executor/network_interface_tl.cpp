@@ -93,6 +93,10 @@ auto& numConnectionNetworkTimeouts =
     *MetricBuilder<Counter64>("operation.numConnectionNetworkTimeouts");
 auto& timeSpentWaitingBeforeConnectionTimeoutMillis =
     *MetricBuilder<Counter64>("operation.totalTimeWaitingBeforeConnectionTimeoutMillis");
+auto& numRequestsTimedOutBeforeConnectionAcquisitionAttempt =
+    *MetricBuilder<Counter64>("operation.numRequestsTimedOutBeforeConnectionAcquisitionAttempt");
+auto& numRequestsTimedOutBeforeSending =
+    *MetricBuilder<Counter64>("operation.numRequestsTimedOutBeforeSentToRemote");
 
 Status appendMetadata(RemoteCommandRequestOnAny* request,
                       const std::unique_ptr<rpc::EgressMetadataHook>& hook) {
@@ -405,8 +409,19 @@ NetworkInterfaceTL::CommandStateBase::CommandStateBase(
     : interface(interface_),
       requestOnAny(std::move(request_)),
       cbHandle(cbHandle_),
+      deadline(requestOnAny.deadline),
+      localTimeoutBuffer(std::max(0, gMaxTimeMsLocalBufferTimeMillis.load())),
       timer(interface->_reactor->makeTimer()),
-      operationKey(requestOnAny.operationKey) {}
+      operationKey(requestOnAny.operationKey) {
+    if (deadline != RemoteCommandRequest::kNoDeadline) {
+        stopwatch.start();
+        if (requestOnAny.opCtx && localTimeoutBuffer > Milliseconds::zero() &&
+            requestOnAny.enforceLocalTimeout) {
+            opCtxDeadlineOverride = std::make_unique<OperationContext::OverrideDeadlineGuard>(
+                requestOnAny.opCtx, localTimeoutBuffer);
+        }
+    }
+}
 
 NetworkInterfaceTL::CommandState::CommandState(NetworkInterfaceTL* interface_,
                                                RemoteCommandRequestOnAny request_,
@@ -461,8 +476,23 @@ AsyncDBClient* NetworkInterfaceTL::RequestState::getClient(const ConnectionHandl
     return checked_cast<connection_pool_tl::TLConnection*>(conn.get())->client();
 }
 
+SemiFuture<ConnectionPool::ConnectionHandle> NetworkInterfaceTL::CommandStateBase::getConnection(
+    size_t idx) {
+    auto poolTimeout = RemoteCommandRequest::kNoTimeout;
+    if (deadline != RemoteCommandRequest::kNoDeadline) {
+        poolTimeout = deadline - interface->now();
+        if (poolTimeout <= Milliseconds::zero()) {
+            numRequestsTimedOutBeforeConnectionAcquisitionAttempt.increment();
+            return Status(
+                requestOnAny.timeoutCode.get_value_or(ErrorCodes::NetworkInterfaceExceededTimeLimit),
+                "Request deadline passed before acquiring a connection for the remote command");
+        }
+    }
+    return interface->_pool->get(requestOnAny.target[idx], requestOnAny.sslMode, poolTimeout);
+}
+
 void NetworkInterfaceTL::CommandStateBase::setTimer(std::shared_ptr<RequestState> requestState) {
-    auto nowVal = interface->now();
+    auto timerDeadline = deadline;
 
     triggerSendRequestNetworkTimeout.executeIf(
         [&](const BSONObj& data) {
@@ -471,14 +501,14 @@ void NetworkInterfaceTL::CommandStateBase::setTimer(std::shared_ptr<RequestState
                   "request"_attr = requestOnAny.cmdObj.toString());
             // Sleep to make sure the elapsed wait time for connection timeout is > 1 millisecond.
             sleepmillis(100);
-            deadline = nowVal;
+            timerDeadline = interface->now();
         },
         [&](const BSONObj& data) {
             return data["collectionNS"].valueStringData() ==
                 requestOnAny.cmdObj.firstElement().valueStringData();
         });
 
-    if (deadline == kNoExpirationDate || !requestOnAny.enforceLocalTimeout) {
+    if (timerDeadline == RemoteCommandRequest::kNoDeadline || !requestOnAny.enforceLocalTimeout) {
         return;
     }
 
@@ -486,8 +516,10 @@ void NetworkInterfaceTL::CommandStateBase::setTimer(std::shared_ptr<RequestState
         requestOnAny.timeoutCode.get_value_or(ErrorCodes::NetworkInterfaceExceededTimeLimit);
 
     // TODO reform with SERVER-41459
-    timer->waitUntil(deadline, baton)
-        .getAsync([this, anchor = shared_from_this(), timeoutCode, requestState](Status status) {
+    timerDeadline += localTimeoutBuffer;
+    timer->waitUntil(timerDeadline, baton)
+        .getAsync([this, anchor = shared_from_this(), timeoutCode, requestState, timerDeadline](
+                      Status status) {
             if (!status.isOK()) {
                 return;
             }
@@ -497,14 +529,14 @@ void NetworkInterfaceTL::CommandStateBase::setTimer(std::shared_ptr<RequestState
 
             const std::string message = str::stream()
                 << "Request " << requestOnAny.id << " timed out"
-                << ", deadline was " << deadline.toString() << ", op was "
+                << ", deadline was " << timerDeadline.toString() << ", op was "
                 << redact(requestOnAny.toString());
 
             LOGV2_DEBUG(22595,
                         2,
                         "Request timed out",
                         "requestId"_attr = requestOnAny.id,
-                        "deadline"_attr = deadline,
+                        "deadline"_attr = timerDeadline,
                         "request"_attr = requestOnAny);
             fulfillFinalPromise(StatusWith<RemoteCommandOnAnyResponse>(RemoteCommandOnAnyResponse(
                 requestState->host, Status(timeoutCode, message), stopwatch.elapsed())));
@@ -619,9 +651,6 @@ Status NetworkInterfaceTL::startCommand(const TaskExecutor::CallbackHandle& cbHa
     }
 
     auto [cmdState, future] = CommandState::make(this, request, cbHandle);
-    if (cmdState->requestOnAny.timeout != cmdState->requestOnAny.kNoTimeout) {
-        cmdState->deadline = cmdState->stopwatch.start() + cmdState->requestOnAny.timeout;
-    }
     cmdState->baton = baton;
 
     if (_svcCtx && cmdState->requestOnAny.options.hedgeOptions.isHedgeEnabled) {
@@ -655,7 +684,7 @@ Status NetworkInterfaceTL::startCommand(const TaskExecutor::CallbackHandle& cbHa
                     durationCount<Milliseconds>(cmdState->connTimeoutWaitTime));
                 auto timeoutCode = cmdState->requestOnAny.timeoutCode;
                 if (timeoutCode &&
-                    cmdState->connTimeoutWaitTime >= cmdState->requestOnAny.timeout) {
+                    cmdState->interface->now() >= cmdState->requestOnAny.deadline) {
                     rs.status = Status(*timeoutCode, rs.status.reason());
                 }
                 if (gEnableDetailedConnectionHealthMetricLogLines.load()) {
@@ -690,7 +719,7 @@ Status NetworkInterfaceTL::startCommand(const TaskExecutor::CallbackHandle& cbHa
 
     // Attempt to get a connection to every target host
     for (size_t idx = 0; idx < request.target.size(); ++idx) {
-        auto connFuture = _pool->get(request.target[idx], request.sslMode, request.timeout);
+        auto connFuture = cmdState->getConnection(idx);
 
         // If connection future is ready or requests should be sent in order, send the request
         // immediately.
@@ -772,7 +801,9 @@ void NetworkInterfaceTL::RequestManager::cancelRequests() {
         isLocked = true;
 
         for (size_t i = 0; i < sentIdx; i++) {
-            requestsToCancel.push_back(requests[i].request.lock());
+            if (requests[i].sentToRemote) {
+                requestsToCancel.push_back(requests[i].request.lock());
+            }
         }
     }
 
@@ -804,6 +835,9 @@ void NetworkInterfaceTL::RequestManager::killOperationsForPendingRequests() {
         for (size_t i = 0; i < sentIdx; i++) {
             auto& context = requests[i];
             invariant(context.initialized);
+            if (!context.sentToRemote) {
+                continue;
+            }
             if (auto requestState = context.request.lock();
                 requestState && requestState->fulfilledPromise) {
                 continue;  // This request is used to fulfill the promise.
@@ -886,10 +920,7 @@ void NetworkInterfaceTL::RequestManager::trySend(
         ->startConnAcquiredTimer();
     std::shared_ptr<RequestState> requestState;
 
-    bool logSetMaxTimeMSHedge = false;
-    bool logSetMaxTimeMS = false;
-    RemoteCommandRequestImpl<HostAndPort>* request;
-    Milliseconds hedgingMaxTimeMS;
+    size_t currentSentIdx;
     {
         stdx::lock_guard<Latch> lk(mutex);
 
@@ -904,7 +935,7 @@ void NetworkInterfaceTL::RequestManager::trySend(
             return;
         }
 
-        auto currentSentIdx = sentIdx++;
+        currentSentIdx = sentIdx++;
 
         requestState = std::make_shared<RequestState>(this, cmdState->shared_from_this());
         requestState->isHedge = currentSentIdx > 0;
@@ -915,29 +946,6 @@ void NetworkInterfaceTL::RequestManager::trySend(
 
         requestState->request = RemoteCommandRequest(cmdState->requestOnAny, idx);
         requestState->host = requestState->request->target;
-
-        request = &requestState->request.value();
-        if (requestState->isHedge) {
-            invariant(request->options.hedgeOptions.isHedgeEnabled);
-            invariant(cmdState->interface->_svcCtx &&
-                      WireSpec::getWireSpec(cmdState->interface->_svcCtx).get()->isInternalClient);
-
-            hedgingMaxTimeMS = Milliseconds(request->options.hedgeOptions.maxTimeMSForHedgedReads);
-            if (request->timeout == RemoteCommandRequest::kNoTimeout ||
-                hedgingMaxTimeMS < request->timeout) {
-                logSetMaxTimeMSHedge = true;
-                request->timeout = hedgingMaxTimeMS;
-            }
-        }
-
-        if (cmdState->interface->_svcCtx && request->timeout != RemoteCommandRequest::kNoTimeout &&
-            WireSpec::getWireSpec(cmdState->interface->_svcCtx).get()->isInternalClient) {
-            logSetMaxTimeMS = true;
-            BSONObjBuilder updatedCmdBuilder;
-            updatedCmdBuilder.appendElements(request->cmdObj);
-            updatedCmdBuilder.append("maxTimeMSOpOnly", request->timeout.count());
-            request->cmdObj = updatedCmdBuilder.obj();
-        }
 
         auto& context = requests.at(currentSentIdx);
         context.initialized = true;
@@ -950,25 +958,6 @@ void NetworkInterfaceTL::RequestManager::trySend(
                 "Sending request",
                 "requestId"_attr = cmdState->requestOnAny.id,
                 "target"_attr = cmdState->requestOnAny.target[idx]);
-
-    if (logSetMaxTimeMSHedge) {
-        LOGV2_DEBUG(4647200,
-                    2,
-                    "Set maxTimeMSOpOnly for hedged request",
-                    "originalMaxTime"_attr = request->timeout,
-                    "reducedMaxTime"_attr = hedgingMaxTimeMS,
-                    "requestId"_attr = cmdState->requestOnAny.id,
-                    "target"_attr = cmdState->requestOnAny.target[idx]);
-    }
-
-    if (logSetMaxTimeMS) {
-        LOGV2_DEBUG(4924402,
-                    2,
-                    "Set maxTimeMSOpOnly for request",
-                    "maxTimeMSOpOnly"_attr = request->timeout,
-                    "requestId"_attr = cmdState->requestOnAny.id,
-                    "target"_attr = cmdState->requestOnAny.target[idx]);
-    }
 
     networkInterfaceHangCommandsAfterAcquireConn.pauseWhileSet();
 
@@ -988,6 +977,61 @@ void NetworkInterfaceTL::RequestManager::trySend(
                     "Skipping request as it has already been fulfilled or canceled",
                     "requestId"_attr = requestState->request->id,
                     "target"_attr = requestState->request->target);
+        requestState->returnConnection(Status::OK());
+        return;
+    }
+
+    auto& request = *requestState->request;
+    auto remaining = RemoteCommandRequest::kNoTimeout;
+    if (request.deadline != RemoteCommandRequest::kNoDeadline) {
+        remaining = request.deadline - cmdState->interface->now();
+        if (remaining <= Milliseconds::zero()) {
+            requestState->returnConnection(Status::OK());
+            numRequestsTimedOutBeforeSending.increment();
+            if (!requestState->isHedge && !cmdState->promiseFulfilling.swap(true)) {
+                cmdState->fulfillFinalPromise(RemoteCommandOnAnyResponse(
+                    requestState->host,
+                    Status(request.timeoutCode.get_value_or(
+                               ErrorCodes::NetworkInterfaceExceededTimeLimit),
+                           "Request deadline passed before sending the remote command"),
+                    cmdState->stopwatch.elapsed()));
+            }
+            return;
+        }
+    }
+
+    if (requestState->isHedge) {
+        invariant(request.options.hedgeOptions.isHedgeEnabled);
+        const auto hedgeTimeout = Milliseconds(request.options.hedgeOptions.maxTimeMSForHedgedReads);
+        remaining = remaining == RemoteCommandRequest::kNoTimeout
+            ? hedgeTimeout
+            : std::min(remaining, hedgeTimeout);
+    }
+
+    if (remaining != RemoteCommandRequest::kNoTimeout && cmdState->interface->_svcCtx &&
+        WireSpec::getWireSpec(cmdState->interface->_svcCtx).get()->isInternalClient) {
+        BSONObjBuilder builder;
+        builder.appendElements(request.cmdObj);
+        builder.append("maxTimeMSOpOnly", remaining.count());
+        request.cmdObj = builder.obj();
+        LOGV2_DEBUG(4924402,
+                    2,
+                    "Set maxTimeMSOpOnly for request",
+                    "maxTimeMSOpOnly"_attr = remaining,
+                    "requestId"_attr = request.id,
+                    "target"_attr = request.target);
+    }
+
+    {
+        stdx::lock_guard<Latch> lk(mutex);
+        if (!isLocked && !cmdState->promiseFulfilling.load()) {
+            requests[currentSentIdx].sentToRemote = true;
+        } else {
+            // Return the unused connection after releasing the request manager's lock.
+            currentSentIdx = requests.size();
+        }
+    }
+    if (currentSentIdx == requests.size()) {
         requestState->returnConnection(Status::OK());
         return;
     }
@@ -1173,7 +1217,7 @@ void NetworkInterfaceTL::ExhaustCommandState::continueExhaustRequest(
         stdx::lock_guard<Latch> lk(stopwatchMutex);
         stopwatch.restart();
     }
-    if (deadline != kNoExpirationDate) {
+    if (deadline != RemoteCommandRequest::kNoDeadline) {
         deadline = stopwatch.start() + requestOnAny.timeout;
     }
 
@@ -1207,15 +1251,12 @@ Status NetworkInterfaceTL::startExhaustCommand(const TaskExecutor::CallbackHandl
     }
 
     auto cmdState = ExhaustCommandState::make(this, request, cbHandle, std::move(onReply), baton);
-    if (cmdState->requestOnAny.timeout != cmdState->requestOnAny.kNoTimeout) {
-        cmdState->deadline = cmdState->stopwatch.start() + cmdState->requestOnAny.timeout;
-    }
     cmdState->baton = baton;
     cmdState->requestManager = std::make_unique<RequestManager>(cmdState.get());
 
     // Attempt to get a connection to every target host
     for (size_t idx = 0; idx < request.target.size(); ++idx) {
-        auto connFuture = _pool->get(request.target[idx], request.sslMode, request.timeout);
+        auto connFuture = cmdState->getConnection(idx);
 
         if (connFuture.isReady()) {
             cmdState->requestManager->trySend(std::move(connFuture).getNoThrow(), idx);
@@ -1284,7 +1325,6 @@ Status NetworkInterfaceTL::_killOperation(CommandStateBase* cmdStateToKill, size
 
     auto cbHandle = executor::TaskExecutor::CallbackHandle();
     auto [killOpCmdState, future] = CommandState::make(this, killOpRequest, cbHandle);
-    killOpCmdState->deadline = killOpCmdState->stopwatch.start() + killOpRequest.timeout;
 
     std::move(future).getAsync(
         [this, operationKey, killOpRequest](StatusWith<RemoteCommandOnAnyResponse> swr) {
@@ -1300,7 +1340,7 @@ Status NetworkInterfaceTL::_killOperation(CommandStateBase* cmdStateToKill, size
         });
 
     // Send the _killOperations request.
-    auto connFuture = _pool->get(target, sslMode, killOpRequest.kNoTimeout);
+    auto connFuture = _pool->get(target, sslMode, killOpRequest.timeout);
     std::move(connFuture)
         .thenRunOn(_reactor)
         .getAsync([this, killOpCmdState = killOpCmdState](auto swConn) {

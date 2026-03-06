@@ -991,6 +991,7 @@ void AsyncResultsMerger::_scheduleKillCursors(WithLock lk, OperationContext* opC
             // the remote request will not be sent. To avoid this, we remove the timeout for the
             // remote 'killCursor' command.
             request.timeout = executor::RemoteCommandRequestBase::kNoTimeout;
+            request.deadline = executor::RemoteCommandRequestBase::kNoDeadline;
 
             // Send kill request; discard callback handle, if any, or failure report, if not.
             _executor->scheduleRemoteCommand(request, [](auto const&) {}).getStatus().ignore();

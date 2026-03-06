@@ -152,7 +152,7 @@ bool OperationContext::hasDeadlineExpired() const {
     }
 
     const auto now = getServiceContext()->getFastClockSource()->now();
-    return now >= getDeadline();
+    return now >= _getExtendedDeadline();
 }
 
 ErrorCodes::Error OperationContext::getTimeoutError() const {
@@ -332,7 +332,7 @@ StatusWith<stdx::cv_status> OperationContext::waitForConditionOrInterruptNoAsser
     bool opHasDeadline = (hasDeadline() && !MONGO_unlikely(maxTimeNeverTimeOut.shouldFail()));
 
     if (opHasDeadline) {
-        deadline = std::min(deadline, getDeadline());
+        deadline = std::min(deadline, _getExtendedDeadline());
     }
 
     try {
@@ -345,7 +345,7 @@ StatusWith<stdx::cv_status> OperationContext::waitForConditionOrInterruptNoAsser
                 cv, m, deadline, _baton.get());
         }();
 
-        if (opHasDeadline && waitStatus == stdx::cv_status::timeout && deadline == getDeadline()) {
+        if (opHasDeadline && waitStatus == stdx::cv_status::timeout && deadline == _getExtendedDeadline()) {
             // It's possible that the system clock used in stdx::condition_variable::wait_until
             // is slightly ahead of the FastClock used in checkForInterrupt. In this case,
             // we treat the operation as though it has exceeded its time limit, just as if the
@@ -512,4 +512,19 @@ bool OperationContext::isIgnoringInterrupts() const {
     return _ignoreInterrupts;
 }
 
+OperationContext::OverrideDeadlineGuard::OverrideDeadlineGuard(OperationContext* opCtx,
+                                                               Milliseconds extension)
+    : _state(opCtx->_deadlineExtensionState) {
+    stdx::lock_guard lk(_state->mutex);
+    if (_state->count++ == 0) {
+        _state->extensionMillis.store(extension.count());
+    }
+}
+
+OperationContext::OverrideDeadlineGuard::~OverrideDeadlineGuard() {
+    stdx::lock_guard lk(_state->mutex);
+    if (--_state->count == 0) {
+        _state->extensionMillis.store(0);
+    }
+}
 }  // namespace mongo

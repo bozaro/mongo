@@ -818,7 +818,39 @@ public:
         }
     }
 
+    /**
+     * Temporarily allows an in-flight remote request to outlive the local operation deadline.
+     * The deadline reported to callers remains the original one.
+     */
+    class OverrideDeadlineGuard {
+    public:
+        OverrideDeadlineGuard(OperationContext* opCtx, Milliseconds extension);
+        ~OverrideDeadlineGuard();
+
+        OverrideDeadlineGuard(const OverrideDeadlineGuard&) = delete;
+        OverrideDeadlineGuard& operator=(const OverrideDeadlineGuard&) = delete;
+
+    private:
+        friend class OperationContext;
+        struct State {
+            Mutex mutex = MONGO_MAKE_LATCH("OperationContext::OverrideDeadlineGuard");
+            unsigned int count = 0;
+            AtomicWord<long long> extensionMillis{0};
+        };
+        // An egress command can outlive its OperationContext.
+        std::shared_ptr<State> _state;
+    };
+
 private:
+    std::shared_ptr<OverrideDeadlineGuard::State> _deadlineExtensionState =
+        std::make_shared<OverrideDeadlineGuard::State>();
+
+    Date_t _getExtendedDeadline() const {
+        return _deadline == Date_t::max()
+            ? _deadline
+            : _deadline + Milliseconds(_deadlineExtensionState->extensionMillis.load());
+    }
+
     StatusWith<stdx::cv_status> waitForConditionOrInterruptNoAssertUntil(
         stdx::condition_variable& cv, BasicLockableAdapter m, Date_t deadline) noexcept override;
 

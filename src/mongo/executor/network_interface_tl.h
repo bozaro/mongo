@@ -194,6 +194,8 @@ private:
          */
         virtual void setTimer(std::shared_ptr<RequestState> requestState);
 
+        SemiFuture<ConnectionPool::ConnectionHandle> getConnection(size_t idx);
+
         /**
          * Fulfill the promise with the response.
          */
@@ -239,7 +241,9 @@ private:
 
         RemoteCommandRequestOnAny requestOnAny;
         TaskExecutor::CallbackHandle cbHandle;
-        Date_t deadline = kNoExpirationDate;
+        Date_t deadline;
+        const Milliseconds localTimeoutBuffer;
+        std::unique_ptr<OperationContext::OverrideDeadlineGuard> opCtxDeadlineOverride;
 
         ClockSource::StopWatch stopwatch;
 
@@ -330,6 +334,7 @@ private:
          */
         struct Context {
             bool initialized = false;
+            bool sentToRemote = false;
             size_t idx;
             std::weak_ptr<RequestState> request;
         };
