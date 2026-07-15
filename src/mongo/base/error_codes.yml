@@ -1303,7 +1303,6 @@ error_codes:
       name: WriteConflictRetryLimitExceeded,
       categories: [SystemOverloadedError, RetriableError],
     }
-
   # A retryable user error from the stream processor's target Atlas cluster.
   - {
       code: 513,
@@ -1312,6 +1311,11 @@ error_codes:
     }
   - {code: 514, name: LightweightStepdownConflict}
   - {code: 515, name: InvalidBSONFromJavaScript, categories: [ValidationError]}
+  - {
+      code: 516,
+      name: ConnectionEstablishmentTimeout,
+      categories: [NetworkError, RetriableError],
+    }
 
   # Extensions API errors that flag an error due to the extension itself.
   # Extension has a malformed vtable.
@@ -1344,6 +1348,13 @@ error_codes:
       code: 530,
       name: SearchRequestCanceledDueToOverload,
       categories: [SystemOverloadedError],
+    }
+
+  # The upstream code 515 is already assigned to InvalidBSONFromJavaScript in 9.0.
+  - {
+      code: 544,
+      name: ConnectionClosedByPeer,
+      categories: [NetworkError, RetriableError],
     }
 
   # ^^^^
