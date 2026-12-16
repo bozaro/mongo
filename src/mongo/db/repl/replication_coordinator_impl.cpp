@@ -4786,6 +4786,9 @@ ReplicationCoordinatorImpl::_setCurrentRSConfig(WithLock lk,
 }
 
 void ReplicationCoordinatorImpl::_wakeReadyWaiters(WithLock lk, boost::optional<OpTime> opTime) {
+    if (_topCoord->isSteppingDown()) {
+        _priorityHandoffProgress.notify_all();
+    }
     _replicationWaiterList.setValueIf(
         lk,
         [this](WithLock lk, const OpTime& opTime, const WriteConcernOptions& writeConcern) {

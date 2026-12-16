@@ -766,6 +766,9 @@ public:
      */
     [[MONGO_MOD_PRIVATE]] int chooseElectionHandoffCandidate();
 
+    bool primarySupportsPriorityHandoff() const;
+    bool isPriorityHandoffCandidateReady(int index) const;
+
     /**
      * Set the outgoing heartbeat message from self
      */

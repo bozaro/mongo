@@ -61,13 +61,36 @@ void ReplicationCoordinatorImpl::autoGetRstlExitStepDown() {
 }
 
 
-void ReplicationCoordinatorImpl::stepDown(OperationContext* opCtx,
-                                          const bool force,
-                                          const Milliseconds& waitTime,
-                                          const Milliseconds& stepdownTime) {
+void ReplicationCoordinatorImpl::stepDown(
+    OperationContext* opCtx,
+    const bool force,
+    const Milliseconds& waitTime,
+    const Milliseconds& stepdownTime,
+    boost::optional<PriorityTakeoverRequest> takeover) {
     const Date_t startTime = _replExecutor->now();
     const Date_t stepDownUntil = startTime + stepdownTime;
     const Date_t waitUntil = startTime + waitTime;
+
+    // Check once before interrupting conflicting operations and again under the transition
+    // lock. A delayed request must not step down a new primary or a reconfigured set.
+    auto validateRequest = [&](WithLock) {
+        const auto& config = _rsConfig.unsafePeek();
+        const int index = takeover->candidateIndex;
+        uassert(ErrorCodes::ConflictingOperationInProgress,
+                "Priority handoff no longer matches the current primary or configuration",
+                _topCoord->getMemberState().primary() && _selfIndex >= 0 &&
+                    _topCoord->getTerm() == takeover->term &&
+                    config.getReplicaSetId() == takeover->replicaSetId &&
+                    config.getConfigVersion() == takeover->configVersion &&
+                    config.getConfigTerm() == takeover->configTerm && index >= 0 &&
+                    index < config.getNumMembers() && config.getMemberAt(index).isElectable() &&
+                    config.getMemberAt(index).getPriority() >
+                        config.getMemberAt(_selfIndex).getPriority());
+    };
+    if (takeover) {
+        std::lock_guard lk(_mutex);
+        validateRequest(lk);
+    }
 
     // Note this check is inherently racy - it's always possible for the node to stepdown from some
     // other path before we acquire the global exclusive lock.  This check is just to try to save us
@@ -111,6 +134,9 @@ void ReplicationCoordinatorImpl::stepDown(OperationContext* opCtx,
 
     opCtx->checkForInterrupt();
 
+    if (takeover) {
+        validateRequest(lk);
+    }
     const long long termAtStart = _topCoord->getTerm();
 
     // This will cause us to fail if we're already in the process of stepping down, or if we've
@@ -204,8 +230,23 @@ void ReplicationCoordinatorImpl::stepDown(OperationContext* opCtx,
     // If attemptStepDown() succeeds, we are guaranteed that no concurrent step up or
     // step down can happen afterwards. So, it's safe to release the mutex before
     // yieldLocksForPreparedTransactions().
-    while (!_topCoord->tryToStartStepDown(
-        termAtStart, _replExecutor->now(), waitUntil, stepDownUntil, force)) {
+    auto readyForHandoff = [&](WithLock lock) {
+        validateRequest(lock);
+        uassert(ErrorCodes::PrimarySteppedDown,
+                "Priority handoff has been superseded",
+                !_topCoord->isSteppingDownUnconditionally());
+        return _topCoord->isPriorityHandoffCandidateReady(takeover->candidateIndex) &&
+            _topCoord->isSafeToStepDown();
+    };
+    while (true) {
+        if ((!takeover || readyForHandoff(lk)) &&
+            _topCoord->tryToStartStepDown(
+                termAtStart, _replExecutor->now(), waitUntil, stepDownUntil, force)) {
+            break;
+        }
+        uassert(ErrorCodes::ExceededTimeLimit,
+                "Priority handoff candidate did not catch up",
+                !takeover || _replExecutor->now() < waitUntil);
         // The stepdown attempt failed. We now release the RSTL to allow secondaries to read the
         // oplog, then wait until enough secondaries are caught up for us to finish stepdown.
         const Date_t startTimeReleaseRSTL = _replExecutor->now();
@@ -219,40 +260,50 @@ void ReplicationCoordinatorImpl::stepDown(OperationContext* opCtx,
         rstg = boost::none;
         invariant(!shard_role_details::getLocker(opCtx)->isLocked());
 
-        auto lastAppliedOpTime = _getMyLastAppliedOpTime(lk);
-        auto currentTerm = _topCoord->getTerm();
-        // If termAtStart != currentTerm, tryToStartStepDown would have thrown.
-        invariant(termAtStart == currentTerm);
-        // As we should not wait for secondaries to catch up if this node has not yet written in
-        // this term, invariant that the lastAppliedOpTime we will wait for has the same term as the
-        // current term. Also see TopologyCoordinator::isSafeToStepDown.
-        invariant(lastAppliedOpTime.getTerm() == currentTerm);
-
-        auto [future, waiter] =
-            _replicationWaiterList.add(lk, lastAppliedOpTime, waiterWriteConcern);
-        lk.unlock();
-
-        // Operations that can be interrupted through opCtx should be executed inside this try/catch
-        // block in case that the operation get interrupted, the stepdown thread doesn't hold RSTL
-        // and _mutex so we can safely reacquire those locks in the onExitGuard to do the cleanup.
+        // Release _mutex on every exceptional exit before running the RSTL cleanup.
         try {
-            auto status = _futureGetNoThrowWithDeadline(
-                opCtx, future, std::min(stepDownUntil, waitUntil), ErrorCodes::ExceededTimeLimit);
+            if (takeover) {
+                ScopeGuard unlock([&] { lk.unlock(); });
+                uassert(ErrorCodes::ExceededTimeLimit,
+                        "Priority handoff candidate did not catch up",
+                        opCtx->waitForConditionOrInterruptUntil(
+                            _priorityHandoffProgress, lk, waitUntil, [&] {
+                                return readyForHandoff(lk);
+                            }));
+            } else {
+                auto lastAppliedOpTime = _getMyLastAppliedOpTime(lk);
+                auto currentTerm = _topCoord->getTerm();
+                // If termAtStart != currentTerm, tryToStartStepDown would have thrown.
+                invariant(termAtStart == currentTerm);
+                // As we should not wait for secondaries to catch up if this node has not yet written in
+                // this term, invariant that the lastAppliedOpTime we will wait for has the same term as the
+                // current term. Also see TopologyCoordinator::isSafeToStepDown.
+                invariant(lastAppliedOpTime.getTerm() == currentTerm);
 
-            // Remove the waiter from the list if it times out before the future is ready.
-            // The replicationWaiterList does not support delayed removal with waiter->givenUp.
-            if (!status.isOK() && !future.isReady()) {
-                lk.lock();
-                invariant(waiter);
-                _replicationWaiterList.remove(lk, lastAppliedOpTime, waiter);
+                // Registering the waiter has to stay under _mutex: a secondary reaching lastAppliedOpTime
+                // in the gap would wake nobody, and with the node stepping down there may be no later
+                // advance to wake it.
+                auto [future, waiter] =
+                    _replicationWaiterList.add(lk, lastAppliedOpTime, waiterWriteConcern);
                 lk.unlock();
-            }
 
-            // We ignore the case where runWithDeadline returns timeoutError because in that case
-            // coming back around the loop and calling tryToStartStepDown again will cause
-            // tryToStartStepDown to return ExceededTimeLimit with the proper error message.
-            if (!status.isOK() && status.code() != ErrorCodes::ExceededTimeLimit) {
-                opCtx->checkForInterrupt();
+                auto status = _futureGetNoThrowWithDeadline(
+                    opCtx, future, std::min(stepDownUntil, waitUntil), ErrorCodes::ExceededTimeLimit);
+
+                // Remove the waiter from the list if it times out before the future is ready.
+                // The replicationWaiterList does not support delayed removal with waiter->givenUp.
+                if (!status.isOK() && !future.isReady()) {
+                    std::lock_guard lock(_mutex);
+                    invariant(waiter);
+                    _replicationWaiterList.remove(lock, lastAppliedOpTime, waiter);
+                }
+
+                // We ignore the case where runWithDeadline returns timeoutError because in that case
+                // coming back around the loop and calling tryToStartStepDown again will cause
+                // tryToStartStepDown to return ExceededTimeLimit with the proper error message.
+                if (!status.isOK() && status.code() != ErrorCodes::ExceededTimeLimit) {
+                    opCtx->checkForInterrupt();
+                }
             }
 
             // Since we have released the RSTL lock at this point, there can be some read
@@ -282,6 +333,9 @@ void ReplicationCoordinatorImpl::stepDown(OperationContext* opCtx,
                   "timeToReacquire"_attr = (endTimeReacquireRSTL - startTimeReacquireRSTL));
             lk.lock();
         } catch (const DBException& ex) {
+            if (lk.owns_lock()) {
+                lk.unlock();
+            }
             // We can get interrupted when reacquiring the RSTL. If that happens, the
             // onExitGuard will create a new client and opCtx to perform the WriteAbility and
             // MemberState cleanup after failed stepdown.
@@ -316,7 +370,8 @@ void ReplicationCoordinatorImpl::stepDown(OperationContext* opCtx,
 
     // If election handoff is enabled, schedule a step-up immediately instead of waiting for the
     // election timeout to expire.
-    if (!force && enableElectionHandoff.load()) {
+    // For a targeted handoff the successful command reply triggers the binding election.
+    if (!takeover && !force && enableElectionHandoff.load()) {
         _performElectionHandoff();
     }
     const Date_t endTime = _replExecutor->now();
