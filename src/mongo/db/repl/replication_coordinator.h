@@ -264,15 +264,25 @@ public:
     virtual SharedSemiFuture<void> awaitReplicationAsyncNoWTimeout(
         const OpTime& opTime, const WriteConcernOptions& writeConcern) = 0;
 
+    struct PriorityTakeoverRequest {
+        OID replicaSetId;
+        long long term;
+        long long configVersion;
+        long long configTerm;
+        int candidateIndex;
+    };
+
     /**
      * Causes this node to relinquish being primary for at least 'stepdownTime'.  If 'force' is
      * false, before doing so it will wait for 'waitTime' for one other electable node to be caught
-     * up before stepping down. Throws on error.
+     * up before stepping down. A priority handoff additionally waits for the specified candidate.
+     * Throws on error.
      */
     virtual void stepDown(OperationContext* opCtx,
                           bool force,
                           const Milliseconds& waitTime,
-                          const Milliseconds& stepdownTime) = 0;
+                          const Milliseconds& stepdownTime,
+                          boost::optional<PriorityTakeoverRequest> takeover = boost::none) = 0;
 
     /**
      * Returns true if the primary can be considered writable for the purpose of introspective

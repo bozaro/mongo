@@ -150,7 +150,11 @@ public:
     SharedSemiFuture<void> awaitReplicationAsyncNoWTimeout(
         const OpTime& opTime, const WriteConcernOptions& writeConcern) final;
 
-    void stepDown(OperationContext*, bool, const Milliseconds&, const Milliseconds&) final;
+    void stepDown(OperationContext*,
+                  bool,
+                  const Milliseconds&,
+                  const Milliseconds&,
+                  boost::optional<PriorityTakeoverRequest> takeover = boost::none) final;
 
     Status checkIfWriteConcernCanBeSatisfied(const WriteConcernOptions&) const final;
 

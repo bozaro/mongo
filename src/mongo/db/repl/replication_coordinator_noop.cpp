@@ -281,9 +281,10 @@ SharedSemiFuture<void> ReplicationCoordinatorNoOp::awaitReplicationAsyncNoWTimeo
 }
 
 void ReplicationCoordinatorNoOp::stepDown(OperationContext*,
-                                          const bool,
+                                          bool,
                                           const Milliseconds&,
-                                          const Milliseconds&) {
+                                          const Milliseconds&,
+                                          boost::optional<PriorityTakeoverRequest>) {
     MONGO_UNREACHABLE;
 }
 

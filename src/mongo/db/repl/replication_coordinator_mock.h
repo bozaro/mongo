@@ -153,7 +153,8 @@ public:
     void stepDown(OperationContext* opCtx,
                   bool force,
                   const Milliseconds& waitTime,
-                  const Milliseconds& stepdownTime) override;
+                  const Milliseconds& stepdownTime,
+                  boost::optional<PriorityTakeoverRequest> takeover = boost::none) override;
 
     bool isWritablePrimaryForReportingPurposes() override;
 

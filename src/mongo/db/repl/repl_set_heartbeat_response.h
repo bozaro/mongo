@@ -80,6 +80,12 @@ public:
     const std::string& getReplicaSetName() const {
         return _setName;
     }
+    bool supportsPriorityHandoff() const {
+        return _supportsPriorityHandoff;
+    }
+    void setSupportsPriorityHandoff(bool value) {
+        _supportsPriorityHandoff = value;
+    }
     bool hasState() const {
         return _stateSet;
     }
@@ -246,6 +252,7 @@ private:
     long long _primaryId = -1;
     long long _term = -1;
 
+    bool _supportsPriorityHandoff = false;
     bool _electableSet = false;
     bool _electable = false;
 };

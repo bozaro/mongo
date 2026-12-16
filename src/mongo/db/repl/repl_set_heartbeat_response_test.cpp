@@ -57,6 +57,7 @@ TEST(ReplSetHeartbeatResponse, DefaultConstructThenSlowlyBuildToFullObj) {
     Date_t appliedWallTime = Date_t() + Seconds(appliedOpTime.getSecs());
     OpTime writtenOpTime = OpTime(Timestamp(50), 0);
     Date_t writtenWallTime = Date_t() + Seconds(writtenOpTime.getSecs());
+    ASSERT_FALSE(hbResponse.supportsPriorityHandoff());
     ASSERT_EQUALS(false, hbResponse.hasState());
     ASSERT_EQUALS(false, hbResponse.hasElectionTime());
     ASSERT_EQUALS(false, hbResponse.hasDurableOpTime());
@@ -72,6 +73,9 @@ TEST(ReplSetHeartbeatResponse, DefaultConstructThenSlowlyBuildToFullObj) {
 
     Status initializeResult = Status::OK();
     ASSERT_EQUALS(hbResponseObj.toString(), hbResponseObjRoundTripChecker.toString());
+
+    hbResponse.setSupportsPriorityHandoff(true);
+    ++fieldsSet;
 
     // set version
     hbResponse.setConfigVersion(1);

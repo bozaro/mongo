@@ -8,7 +8,6 @@
  */
 import {configureFailPoint} from "jstests/libs/fail_point_util.js";
 import {after, before, describe, it} from "jstests/libs/mochalite.js";
-import {ReplSetTest} from "jstests/libs/replsettest.js";
 import {checkLog} from "src/mongo/shell/check_log.js";
 
 describe("Write between priority takeover ballots", function () {

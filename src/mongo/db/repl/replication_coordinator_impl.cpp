@@ -3140,10 +3140,32 @@ void ReplicationCoordinatorImpl::autoGetRstlExitStepDown() {
 void ReplicationCoordinatorImpl::stepDown(OperationContext* opCtx,
                                           const bool force,
                                           const Milliseconds& waitTime,
-                                          const Milliseconds& stepdownTime) {
+                                          const Milliseconds& stepdownTime,
+                                          boost::optional<PriorityTakeoverRequest> takeover) {
     const Date_t startTime = _replExecutor->now();
     const Date_t stepDownUntil = startTime + stepdownTime;
     const Date_t waitUntil = startTime + waitTime;
+
+    // Check once before interrupting conflicting operations and again under the transition
+    // lock. A delayed request must not step down a new primary or a reconfigured set.
+    auto validateRequest = [&](WithLock) {
+        const auto& config = _rsConfig.unsafePeek();
+        const int index = takeover->candidateIndex;
+        uassert(ErrorCodes::ConflictingOperationInProgress,
+                "Priority handoff no longer matches the current primary or configuration",
+                _topCoord->getMemberState().primary() && _selfIndex >= 0 &&
+                    _topCoord->getTerm() == takeover->term &&
+                    config.getReplicaSetId() == takeover->replicaSetId &&
+                    config.getConfigVersion() == takeover->configVersion &&
+                    config.getConfigTerm() == takeover->configTerm && index >= 0 &&
+                    index < config.getNumMembers() && config.getMemberAt(index).isElectable() &&
+                    config.getMemberAt(index).getPriority() >
+                        config.getMemberAt(_selfIndex).getPriority());
+    };
+    if (takeover) {
+        std::lock_guard lk(_mutex);
+        validateRequest(lk);
+    }
 
     // Note this check is inherently racy - it's always possible for the node to stepdown from some
     // other path before we acquire the global exclusive lock.  This check is just to try to save us
@@ -3168,6 +3190,9 @@ void ReplicationCoordinatorImpl::stepDown(OperationContext* opCtx,
 
     opCtx->checkForInterrupt();
 
+    if (takeover) {
+        validateRequest(lk);
+    }
     const long long termAtStart = _topCoord->getTerm();
 
     // This will cause us to fail if we're already in the process of stepping down, or if we've
@@ -3224,9 +3249,23 @@ void ReplicationCoordinatorImpl::stepDown(OperationContext* opCtx,
     // If attemptStepDown() succeeds, we are guaranteed that no concurrent step up or
     // step down can happen afterwards. So, it's safe to release the mutex before
     // yieldLocksForPreparedTransactions().
-    while (!_topCoord->tryToStartStepDown(
-        termAtStart, _replExecutor->now(), waitUntil, stepDownUntil, force)) {
-
+    auto readyForHandoff = [&](WithLock lock) {
+        validateRequest(lock);
+        uassert(ErrorCodes::PrimarySteppedDown,
+                "Priority handoff has been superseded",
+                !_topCoord->isSteppingDownUnconditionally());
+        return _topCoord->isPriorityHandoffCandidateReady(takeover->candidateIndex) &&
+            _topCoord->isSafeToStepDown();
+    };
+    while (true) {
+        if ((!takeover || readyForHandoff(lk)) &&
+            _topCoord->tryToStartStepDown(
+                termAtStart, _replExecutor->now(), waitUntil, stepDownUntil, force)) {
+            break;
+        }
+        uassert(ErrorCodes::ExceededTimeLimit,
+                "Priority handoff candidate did not catch up",
+                !takeover || _replExecutor->now() < waitUntil);
         // The stepdown attempt failed. We now release the RSTL to allow secondaries to read the
         // oplog, then wait until enough secondaries are caught up for us to finish stepdown.
         arsd.rstlRelease();
@@ -3257,6 +3296,16 @@ void ReplicationCoordinatorImpl::stepDown(OperationContext* opCtx,
             arsd.rstlReacquire();
             lk.lock();
         });
+
+        if (takeover) {
+            uassert(ErrorCodes::ExceededTimeLimit,
+                    "Priority handoff candidate did not catch up",
+                    opCtx->waitForConditionOrInterruptUntil(
+                        _priorityHandoffProgress, lk, waitUntil, [&] {
+                            return readyForHandoff(lk);
+                        }));
+            continue;
+        }
 
         auto lastAppliedOpTime = _getMyLastAppliedOpTime_inlock();
         auto currentTerm = _topCoord->getTerm();
@@ -3317,7 +3366,8 @@ void ReplicationCoordinatorImpl::stepDown(OperationContext* opCtx,
 
     // If election handoff is enabled, schedule a step-up immediately instead of waiting for the
     // election timeout to expire.
-    if (!force && enableElectionHandoff.load()) {
+    // For a targeted handoff the successful command reply triggers the binding election.
+    if (!takeover && !force && enableElectionHandoff.load()) {
         _performElectionHandoff();
     }
 }
@@ -5570,6 +5620,9 @@ ReplicationCoordinatorImpl::_setCurrentRSConfig(WithLock lk,
 }
 
 void ReplicationCoordinatorImpl::_wakeReadyWaiters(WithLock lk, boost::optional<OpTime> opTime) {
+    if (_topCoord->isSteppingDown()) {
+        _priorityHandoffProgress.notify_all();
+    }
     _replicationWaiterList.setValueIf_inlock(
         lk,
         [this](WithLock lk, const OpTime& opTime, const SharedWaiterHandle& waiter) {

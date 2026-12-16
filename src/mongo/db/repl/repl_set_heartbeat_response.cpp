@@ -111,6 +111,9 @@ void ReplSetHeartbeatResponse::addToBSON(BSONObjBuilder* builder) const {
         _durableOpTime.append(kDurableOpTimeFieldName, builder);
         builder->appendDate(kDurableWallTimeFieldName, _durableWallTime);
     }
+    if (_supportsPriorityHandoff) {
+        builder->append("supportsPriorityHandoff", true);
+    }
     if (_electableSet) {
         *builder << kIsElectableFieldName << _electable;
     }
@@ -175,6 +178,7 @@ Status ReplSetHeartbeatResponse::initialize(const BSONObj& doc, long long term) 
     _durableWallTime = durableWallTimeElement.Date();
     _durableOpTimeSet = true;
 
+    _supportsPriorityHandoff = doc["supportsPriorityHandoff"].trueValue();
     status = bsonExtractBooleanField(doc, kIsElectableFieldName, &_electable);
     if (!status.isOK()) {
         _electableSet = false;

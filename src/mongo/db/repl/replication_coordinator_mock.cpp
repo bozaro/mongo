@@ -188,10 +188,11 @@ SharedSemiFuture<void> ReplicationCoordinatorMock::awaitReplicationAsyncNoWTimeo
     return Future<ReplicationCoordinator::StatusAndDuration>::makeReady(result).ignoreValue();
 }
 
-void ReplicationCoordinatorMock::stepDown(OperationContext* opCtx,
-                                          bool force,
-                                          const Milliseconds& waitTime,
-                                          const Milliseconds& stepdownTime) {}
+void ReplicationCoordinatorMock::stepDown(OperationContext*,
+                                          bool,
+                                          const Milliseconds&,
+                                          const Milliseconds&,
+                                          boost::optional<PriorityTakeoverRequest>) {}
 
 bool ReplicationCoordinatorMock::isWritablePrimaryForReportingPurposes() {
     // TODO

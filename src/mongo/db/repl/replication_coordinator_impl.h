@@ -201,7 +201,8 @@ public:
     void stepDown(OperationContext* opCtx,
                   bool force,
                   const Milliseconds& waitTime,
-                  const Milliseconds& stepdownTime) override;
+                  const Milliseconds& stepdownTime,
+                  boost::optional<PriorityTakeoverRequest> takeover = boost::none) override;
 
     bool isWritablePrimaryForReportingPurposes() override;
 
@@ -1045,6 +1046,7 @@ private:
         std::unique_ptr<VoteRequester> _voteRequester;
         // Flag that indicates whether the election has been canceled.
         bool _isCanceled = false;
+        executor::TaskExecutor::CallbackHandle _priorityHandoff;
         // Event that the election code will signal when the in-progress election completes.
         executor::TaskExecutor::EventHandle _electionFinishedEvent;
 
@@ -1884,6 +1886,8 @@ private:
     // The term of the last election that resulted in this node becoming primary.  "Shadow" because
     // this follows the authoritative value in the topology coordinatory.
     AtomicWord<long long> _electionIdTermShadow;  // (S)
+
+    stdx::condition_variable _priorityHandoffProgress;  // (M)
 
     // Used to signal threads waiting for changes to _memberState.
     stdx::condition_variable _memberStateChange;  // (M)
