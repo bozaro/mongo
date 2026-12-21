@@ -14,6 +14,7 @@
 #include "mongo/client/sdam/topology_listener.h"
 #include "mongo/client/streamable_replica_set_monitor.h"
 #include "mongo/db/service_context.h"
+#include "mongo/executor/egress_connection_closer_manager.h"
 #include "mongo/executor/network_connection_hook.h"
 #include "mongo/executor/network_interface_factory.h"
 #include "mongo/executor/network_interface_thread_pool.h"
@@ -133,7 +134,13 @@ void ReplicaSetMonitorManager::_setupTaskExecutorAndStats(WithLock) {
     auto networkConnectionHook = std::make_unique<ReplicaSetMonitorManagerNetworkConnectionHook>();
 
     std::shared_ptr<NetworkInterface> networkInterface = executor::makeNetworkInterface(
-        "ReplicaSetMonitor-TaskExecutor", std::move(networkConnectionHook), std::move(hookList));
+        "ReplicaSetMonitor-TaskExecutor",
+        std::move(networkConnectionHook),
+        std::move(hookList),
+        executor::ConnectionPool::Options(),
+        transport::TransportProtocol::MongoRPC,
+        false,
+        true);
     _connectionManager = std::make_unique<ReplicaSetMonitorConnectionManager>(networkInterface);
 
     auto pool = std::make_unique<NetworkInterfaceThreadPool>(networkInterface.get());
@@ -346,6 +353,10 @@ bool ReplicaSetMonitorManager::isShutdown() const {
 void ReplicaSetMonitorConnectionManager::dropConnections(const HostAndPort& target,
                                                          const Status& status) {
     _network->dropConnections(target, status);
+}
+
+void ReplicaSetMonitorConnectionManager::onHostUnreachable(const HostAndPort& target) {
+    executor::EgressConnectionCloserManager::get(getGlobalServiceContext()).onHostUnreachable(target);
 }
 
 void ReplicaSetMonitorManager::installMonitor_forTests(std::shared_ptr<ReplicaSetMonitor> monitor) {

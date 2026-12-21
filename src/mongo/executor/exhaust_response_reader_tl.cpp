@@ -38,6 +38,7 @@ ExhaustResponseReaderTL::InFlightReadCanceller::startRead() {
         invariant(!_inFlight);
         _inFlight = source;
         id = _inFlightId = ++_lastId;
+        _timedOut = false;
         done = _canceled || _finished;
     }
     if (done) {
@@ -46,14 +47,27 @@ ExhaustResponseReaderTL::InFlightReadCanceller::startRead() {
     return {source->token(), id};
 }
 
-void ExhaustResponseReaderTL::InFlightReadCanceller::finishRead(uint64_t id) {
-    _consumeInFlight(id);
+bool ExhaustResponseReaderTL::InFlightReadCanceller::finishRead(uint64_t id) {
+    std::shared_ptr<CancellationSource> source;
+    std::lock_guard lk(_mutex);
+    if (_inFlightId != id) {
+        return false;
+    }
+    source = std::move(_inFlight);
+    return _timedOut;
 }
 
 void ExhaustResponseReaderTL::InFlightReadCanceller::cancelRead(uint64_t id) {
-    if (auto source = _consumeInFlight(id)) {
-        source->cancel();
+    std::shared_ptr<CancellationSource> source;
+    {
+        std::lock_guard lk(_mutex);
+        if (_inFlightId != id || !_inFlight || _canceled) {
+            return;
+        }
+        _timedOut = true;
+        source = std::move(_inFlight);
     }
+    source->cancel();
 }
 
 void ExhaustResponseReaderTL::InFlightReadCanceller::cancel() {
@@ -81,20 +95,16 @@ void ExhaustResponseReaderTL::InFlightReadCanceller::finish() {
     }
 }
 
-std::shared_ptr<CancellationSource>
-ExhaustResponseReaderTL::InFlightReadCanceller::_consumeInFlight(uint64_t id) {
-    std::lock_guard lk(_mutex);
-    return id == _inFlightId ? std::move(_inFlight) : nullptr;
-}
-
 ExhaustResponseReaderTL::ExhaustResponseReaderTL(
     RemoteCommandRequest originatingRequest,
     RemoteCommandResponse initialResponse,
     std::shared_ptr<AsyncClientFactory::AsyncClientHandle> client,
     std::shared_ptr<Baton> baton,
     std::shared_ptr<transport::Reactor> reactor,
-    const CancellationToken& token)
+    const CancellationToken& token,
+    boost::optional<ErrorCodes::Error> responseTimeoutCode)
     : _originatingRequest(std::move(originatingRequest)),
+      _responseTimeoutCode(responseTimeoutCode),
       _initialResponse(std::move(initialResponse)),
       _client(std::move(client)),
       _baton(std::move(baton)),
@@ -195,10 +205,15 @@ SemiFuture<RemoteCommandResponse> ExhaustResponseReaderTL::next() {
         .onCompletion([this, readId = read.id](StatusWith<RemoteCommandResponse> swResp)
                           -> StatusWith<RemoteCommandResponse> {
             _timer->cancel(_baton);
-            _inFlightReadCanceller->finishRead(readId);
+            const bool timedOut = _inFlightReadCanceller->finishRead(readId);
 
             if (swResp.isOK()) {
                 return swResp;
+            }
+            if (timedOut && swResp == ErrorCodes::CallbackCanceled && _responseTimeoutCode) {
+                return RemoteCommandResponse(
+                    _originatingRequest.target,
+                    Status(*_responseTimeoutCode, "Timed out waiting for the next exhaust response"));
             }
             return RemoteCommandResponse(_originatingRequest.target, std::move(swResp.getStatus()));
         })

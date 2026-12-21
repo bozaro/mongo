@@ -32,7 +32,8 @@ std::unique_ptr<NetworkInterface> makeNetworkInterface(
     std::unique_ptr<rpc::EgressMetadataHook> metadataHook,
     ConnectionPool::Options options = ConnectionPool::Options(),
     transport::TransportProtocol protocol = transport::TransportProtocol::MongoRPC,
-    bool trackRequestCounts = false);
+    bool trackRequestCounts = false,
+    bool isHealthMonitor = false);
 
 #ifdef MONGO_CONFIG_GRPC
 /**
@@ -51,7 +52,8 @@ std::unique_ptr<NetworkInterface> makeNetworkInterfaceWithClientFactory(
     std::string_view instanceName,
     std::shared_ptr<AsyncClientFactory> clientFactory,
     std::unique_ptr<rpc::EgressMetadataHook> metadataHook,
-    bool trackRequestCounts = false);
+    bool trackRequestCounts = false,
+    bool isHealthMonitor = false);
 
 }  // namespace executor
 }  // namespace mongo

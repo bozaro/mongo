@@ -41,7 +41,8 @@ std::unique_ptr<NetworkInterface> makeNetworkInterface(
     std::unique_ptr<rpc::EgressMetadataHook> metadataHook,
     ConnectionPool::Options connPoolOptions,
     transport::TransportProtocol protocol,
-    bool trackRequestCounts) {
+    bool trackRequestCounts,
+    bool isHealthMonitor) {
     // instanceName flows into PooledAsyncClientFactory::_name which is sent as the
     // applicationName in the hello handshake for every connection this interface opens.
     // An empty name would make those connections invisible to server-side policies that
@@ -58,7 +59,8 @@ std::unique_ptr<NetworkInterface> makeNetworkInterface(
         std::make_shared<PooledAsyncClientFactory>(
             makeInstanceName(instanceName), std::move(connPoolOptions), std::move(hook), protocol),
         std::move(metadataHook),
-        trackRequestCounts);
+        trackRequestCounts,
+        isHealthMonitor);
 }
 
 #ifdef MONGO_CONFIG_GRPC
@@ -75,11 +77,18 @@ std::unique_ptr<NetworkInterface> makeNetworkInterfaceWithClientFactory(
     std::string_view instanceName,
     std::shared_ptr<AsyncClientFactory> clientFactory,
     std::unique_ptr<rpc::EgressMetadataHook> metadataHook,
-    bool trackRequestCounts) {
+    bool trackRequestCounts,
+    bool isHealthMonitor) {
+    auto* connectionCloserManager =
+        !isHealthMonitor && hasGlobalServiceContext()
+        ? &EgressConnectionCloserManager::get(getGlobalServiceContext())
+        : nullptr;
     return std::make_unique<NetworkInterfaceTL>(makeInstanceName(instanceName),
                                                 std::move(clientFactory),
                                                 std::move(metadataHook),
-                                                trackRequestCounts);
+                                                trackRequestCounts,
+                                                connectionCloserManager,
+                                                isHealthMonitor);
 }
 
 }  // namespace executor
