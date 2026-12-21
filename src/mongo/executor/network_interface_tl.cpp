@@ -503,6 +503,110 @@ void NetworkInterfaceTL::CommandStateBase::setTimer() {
         });
 }
 
+void NetworkInterfaceTL::CommandStateBase::startHeartbeat() {
+    if (Milliseconds(gEgressCommandHeartbeatIntervalMS.load()) <= Milliseconds::zero() ||
+        request.fireAndForget || request.isKillOp) {
+        return;
+    }
+    heartbeatTimer = interface->_reactor->makeTimer();
+    _armHeartbeatTimer();
+}
+
+void NetworkInterfaceTL::CommandStateBase::_armHeartbeatTimer() {
+    const auto interval = Milliseconds(gEgressCommandHeartbeatIntervalMS.load());
+    if (interval <= Milliseconds::zero() || commandFinished.load() ||
+        cancelSource.token().isCanceled()) {
+        return;
+    }
+    heartbeatTimer->waitUntil(interface->now() + interval, nullptr)
+        .getAsync([this, weakState = weak_from_this()](Status status) {
+            if (!status.isOK()) {
+                return;
+            }
+            auto cmdState = weakState.lock();
+            if (!cmdState) {
+                return;
+            }
+            cmdState->_sendHeartbeatProbe();
+        });
+}
+
+void NetworkInterfaceTL::CommandStateBase::_sendHeartbeatProbe() {
+    if (commandFinished.load() || cancelSource.token().isCanceled()) {
+        return;
+    }
+    const auto probeTimeout = Milliseconds(gEgressCommandHeartbeatIntervalMS.load());
+    if (probeTimeout <= Milliseconds::zero()) {
+        return;
+    }
+
+    LOGV2_DEBUG(9484104,
+                2,
+                "Sending heartbeat probe for in-flight command",
+                "requestId"_attr = request.id,
+                "target"_attr = request.target);
+
+    // The probe runs on a separate connection: the connection carrying the original request is
+    // checked out, and the wire protocol does not allow interleaving a second command on it.
+    auto probeCancelSource = std::make_shared<CancellationSource>();
+    auto probeTimer = std::shared_ptr<transport::ReactorTimer>(interface->_reactor->makeTimer());
+    probeTimer->waitUntil(interface->now() + probeTimeout, nullptr)
+        .getAsync([probeCancelSource](Status status) {
+            if (status.isOK()) {
+                probeCancelSource->cancel();
+            }
+        });
+
+    auto probeClient = std::make_shared<std::shared_ptr<AsyncClientFactory::AsyncClientHandle>>();
+    interface->_clientFactory->get(request.target, request.sslMode, probeTimeout)
+        .thenRunOn(interface->_reactor)
+        .then([this, anchor = shared_from_this(), probeClient, probeCancelSource, probeTimeout](
+                  std::shared_ptr<AsyncClientFactory::AsyncClientHandle> client) {
+            *probeClient = std::move(client);
+            RemoteCommandRequest probeRequest(
+                request.target, DatabaseName::kAdmin, BSON("hello" << 1), nullptr, probeTimeout);
+            probeRequest.sslMode = request.sslMode;
+            return (*probeClient)->getClient().runCommandRequest(
+                std::move(probeRequest), nullptr, nullptr, probeCancelSource->token());
+        })
+        .onCompletion(
+            [this, anchor = shared_from_this(), probeClient, probeCancelSource, probeTimer](
+                StatusWith<RemoteCommandResponse> swResp) {
+                probeTimer->cancel();
+                probeCancelSource->cancel();
+
+                const Status probeStatus =
+                    swResp.isOK() ? swResp.getValue().status : swResp.getStatus();
+                if (*probeClient) {
+                    if (probeStatus.isOK()) {
+                        (*probeClient)->indicateUsed();
+                        (*probeClient)->indicateSuccess();
+                    } else {
+                        // The probe connection may have a late reply in flight; drop it.
+                        (*probeClient)->indicateFailure(probeStatus);
+                    }
+                }
+
+                if (commandFinished.load() || cancelSource.token().isCanceled()) {
+                    return;
+                }
+                if (probeStatus.isOK()) {
+                    _armHeartbeatTimer();
+                    return;
+                }
+
+                LOGV2(9484105,
+                      "Heartbeat probe failed while command in flight; canceling command",
+                      "requestId"_attr = request.id,
+                      "target"_attr = request.target,
+                      "error"_attr = probeStatus);
+                cancel({ErrorCodes::HostUnreachable,
+                        str::stream() << "Heartbeat probe to " << request.target
+                                      << " failed while command was in flight: " << probeStatus});
+            })
+        .getAsync([](Status) {});
+}
+
 void NetworkInterfaceTL::CommandStateBase::releaseClientHandle(Status status) {
     invariant(clientHandle);
 
@@ -584,6 +688,7 @@ ExecutorFuture<RemoteCommandResponse> NetworkInterfaceTL::CommandState::sendRequ
                const auto connAcquiredTimer = clientHandle->getAcquiredTimer();
                // This is a bit early, but lets err on the side of caution here.
                isSentToRemote = true;
+               startHeartbeat();
                return clientHandle->getClient().runCommandRequest(std::move(req),
                                                                   baton,
                                                                   std::move(connAcquiredTimer),
@@ -1001,6 +1106,7 @@ ExecutorFuture<RemoteCommandResponse> NetworkInterfaceTL::CommandStateBase::send
     return sendRequestImpl(std::move(requestToSend))
         .onCompletion(
             [this, anchor = shared_from_this()](StatusWith<RemoteCommandResponse> swResp) {
+                commandFinished.store(true);
                 auto status = swResp.isOK() ? swResp.getValue().status : swResp.getStatus();
                 if (swResp == ErrorCodes::CallbackCanceled) {
                     std::lock_guard lock(cancelMutex);

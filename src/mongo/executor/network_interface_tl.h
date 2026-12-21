@@ -174,6 +174,15 @@ private:
         void setTimer();
 
         /**
+         * Arms periodic heartbeat probes for this in-flight request when
+         * gEgressCommandHeartbeatIntervalMS is set. Each probe sends a 'hello' to the target
+         * over a separate pooled connection; if the probe fails, the request is canceled with
+         * a retryable network error so it can be retargeted (e.g. to a newly elected primary)
+         * instead of waiting indefinitely for a reply that will never arrive.
+         */
+        void startHeartbeat();
+
+        /**
          * Cancel the operation with the provided status.
          */
         void cancel(Status status);
@@ -219,6 +228,15 @@ private:
         // Indicates whether or not this command has been sent to the remote, so that we know what
         // cleanup is required on failure.
         bool isSentToRemote = false;
+
+        // Set when the request completes (successfully or not); stops heartbeat probing.
+        Atomic<bool> commandFinished{false};
+
+    private:
+        void _armHeartbeatTimer();
+        void _sendHeartbeatProbe();
+
+        std::unique_ptr<transport::ReactorTimer> heartbeatTimer;
     };
 
     struct CommandState final : public CommandStateBase {

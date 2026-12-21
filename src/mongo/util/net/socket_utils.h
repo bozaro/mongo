@@ -21,6 +21,27 @@ void setSocketKeepAliveParams(int sock,
                               Seconds maxKeepIdleSecs = kMaxKeepIdleSecs,
                               Seconds maxKeepIntvlSecs = kMaxKeepIntvlSecs);
 
+/**
+ * Configures TCP-level liveness probing ("heartbeats") on an egress socket:
+ *  - keepalive idle/interval: applied with the same "only tighten, never raise" (applyMax)
+ *    semantics as setSocketKeepAliveParams, so the defaults preserve prior egress behavior
+ *    exactly. The kernel sends probe packets while the connection is idle, e.g. while the
+ *    response to a long-running command is pending;
+ *  - keepCount (TCP_KEEPCNT) and userTimeout (Linux TCP_USER_TIMEOUT): new knobs applied only
+ *    when non-zero. userTimeout bounds how long transmitted data may remain unacknowledged
+ *    before the kernel aborts the connection, detecting peers that silently drop packets
+ *    (blackholes) even while a request is in flight, when keepalive probes do not fire because
+ *    data is outstanding.
+ * A 'keepCount' of 0 leaves the OS default probe count; a 'userTimeout' of 0 disables the
+ * user timeout. Unsupported options on a given platform are skipped.
+ */
+void setSocketHeartbeatParams(int sock,
+                              logv2::LogSeverity severity,
+                              Seconds keepIdle,
+                              Seconds keepInterval,
+                              int keepCount,
+                              Milliseconds userTimeout);
+
 std::string makeUnixSockPath(int port, std::string_view label = "");
 std::string makeProxyUnixSockPath(int port, std::string_view prefix);
 

@@ -36,6 +36,58 @@ server_parameters:
         default: true
         redact: false
 
+    # TCP-level liveness probes ("heartbeats") for outbound (egress) connections.
+    # Keepalive probes are sent by the kernel while the connection is idle, e.g. while
+    # waiting for the response to a long-running command. TCP_USER_TIMEOUT additionally
+    # bounds how long transmitted data may remain unacknowledged, detecting peers that
+    # silently drop packets (blackholes) even while a request is in flight and keepalive
+    # probes do not fire. See SERVER-120334.
+    egressSocketKeepAliveIdleSecs:
+        description: >-
+            Time in seconds an egress TCP connection must be idle before the kernel starts
+            sending keepalive probe packets.
+        set_at: [startup, runtime]
+        cpp_varname: gEgressSocketKeepAliveIdleSecs
+        cpp_vartype: Atomic<int>
+        default: 300
+        validator: {gte: 1}
+        redact: false
+
+    egressSocketKeepAliveIntervalSecs:
+        description: >-
+            Interval in seconds between keepalive probe packets on egress TCP connections.
+        set_at: [startup, runtime]
+        cpp_varname: gEgressSocketKeepAliveIntervalSecs
+        cpp_vartype: Atomic<int>
+        default: 1
+        validator: {gte: 1}
+        redact: false
+
+    egressSocketKeepAliveCount:
+        description: >-
+            Number of unacknowledged keepalive probes before an egress TCP connection is
+            considered dead. 0 leaves the operating system default.
+        set_at: [startup, runtime]
+        cpp_varname: gEgressSocketKeepAliveCount
+        cpp_vartype: Atomic<int>
+        default: 0
+        validator: {gte: 0}
+        redact: false
+
+    egressSocketUserTimeoutMillis:
+        description: >-
+            Maximum time in milliseconds that transmitted data on an egress TCP connection
+            may remain unacknowledged before the kernel aborts the connection (Linux
+            TCP_USER_TIMEOUT). Unlike a command timeout, this only fires when the peer stops
+            acknowledging data, so it is safe for legitimately long-running commands on
+            healthy connections. 0 disables it.
+        set_at: [startup, runtime]
+        cpp_varname: gEgressSocketUserTimeoutMillis
+        cpp_vartype: Atomic<int>
+        default: 0
+        validator: {gte: 0}
+        redact: false
+
     maxIncomingConnectionsOverride:
         description: "CIDR ranges that are exempt from the maxIncomingConnections limit"
         set_at: runtime # Use the configuration option for setting this at startup.

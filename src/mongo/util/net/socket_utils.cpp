@@ -219,6 +219,47 @@ void setSocketKeepAliveParams(int sock,
 #endif  // _WIN32
 }
 
+void setSocketHeartbeatParams(int sock,
+                              logv2::LogSeverity severity,
+                              Seconds keepIdle,
+                              Seconds keepInterval,
+                              int keepCount,
+                              Milliseconds userTimeout) {
+    // Keepalive idle/interval reuse setSocketKeepAliveParams' "only tighten, never raise"
+    // (applyMax) semantics, so the default values preserve the prior egress behavior exactly
+    // even on systems with custom keepalive tuning. The probe count and user timeout are new
+    // knobs with no prior baseline, so they are only applied when explicitly enabled.
+    setSocketKeepAliveParams(sock, severity, keepIdle, keepInterval);
+
+#if !defined(_WIN32)
+    auto setOption = [&](int level, int optname, int value, std::string_view optName) {
+        try {
+            setSocketOption(sock, level, optname, value);
+        } catch (const std::system_error& ex) {
+            LOGV2_DEBUG(9484103,
+                        severity.toInt(),
+                        "Can't set egress socket heartbeat option",
+                        "optname"_attr = optName,
+                        "error"_attr = errorMessage(ex.code()));
+        }
+    };
+
+#if defined(TCP_KEEPCNT)
+    if (keepCount > 0) {
+        setOption(IPPROTO_TCP, TCP_KEEPCNT, keepCount, "TCP_KEEPCNT");
+    }
+#endif
+#if defined(TCP_USER_TIMEOUT)
+    if (userTimeout > Milliseconds::zero()) {
+        setOption(IPPROTO_TCP,
+                  TCP_USER_TIMEOUT,
+                  durationCount<Milliseconds>(userTimeout),
+                  "TCP_USER_TIMEOUT");
+    }
+#endif
+#endif  // !_WIN32
+}
+
 std::string makeUnixSockPath(int port, std::string_view label) {
     str::stream stream;
     stream << serverGlobalParams.socket << "/mongodb-";

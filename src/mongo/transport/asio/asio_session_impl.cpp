@@ -151,7 +151,20 @@ CommonAsioSession::CommonAsioSession(
             asioTransportLayerSessionPauseBeforeSetSocketOption.pauseWhileSet();
             setSocketOption(_socket, NoDelayOption(true), "session no delay", sev);
             setSocketOption(_socket, KeepAliveOption(true), "session keep alive", sev);
-            setSocketKeepAliveParams(_socket.native_handle(), sev);
+            if (isIngressSession) {
+                setSocketKeepAliveParams(_socket.native_handle(), sev);
+            } else {
+                // Egress sockets get tunable TCP-level heartbeats so that a peer which
+                // silently drops packets (a blackhole) is detected while a long-running
+                // command is in flight, instead of waiting for the kernel's default
+                // retransmission budget (~15 minutes). See SERVER-120334.
+                setSocketHeartbeatParams(_socket.native_handle(),
+                                         sev,
+                                         Seconds(gEgressSocketKeepAliveIdleSecs.load()),
+                                         Seconds(gEgressSocketKeepAliveIntervalSecs.load()),
+                                         gEgressSocketKeepAliveCount.load(),
+                                         Milliseconds(gEgressSocketUserTimeoutMillis.load()));
+            }
         }
 
         _localAddr = endpointToSockAddr(localEndpoint);

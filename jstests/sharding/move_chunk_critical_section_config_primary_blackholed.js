@@ -8,6 +8,15 @@
  * Verify that the migration commits and writes resume after an election while the old primary is
  * still unreachable from the donor.
  *
+ * The test enables two liveness mechanisms on egress connections:
+ *  - egressCommandHeartbeatIntervalMS: while the commit is in flight, the donor periodically
+ *    probes the target with 'hello' on a separate connection. mongobridge silently discards
+ *    the donor's messages (TCP stays healthy), so only an application-level probe can detect
+ *    the blackhole; a failed probe cancels the commit with a retryable network error and the
+ *    donor retargets it to the newly elected primary.
+ *  - egressSocketUserTimeoutMillis: TCP-level heartbeats that additionally bound how long
+ *    transmitted data may go unacknowledged, covering real network-level blackholes.
+ *
  * @tags: [
  *   config_shard_incompatible,
  *   multiversion_incompatible,
@@ -38,6 +47,20 @@ const legacyMigrationParams = {
     featureFlagAuthoritativeShardsDDL: false,
 };
 
+// Liveness probes for egress connections. The application-level heartbeat is the knob that
+// matters for this test: mongobridge reads (and TCP-acknowledges) the donor's messages before
+// discarding them, so the kernel sees a healthy connection and only a 'hello' probe on a
+// separate connection can detect that replies will never arrive. A failed probe cancels the
+// in-flight commit with a retryable error; the retry budget must span the ~10s election.
+const socketHeartbeatParams = {
+    egressCommandHeartbeatIntervalMS: 2000,
+    defaultClientMaxRetryAttempts: 10,
+    egressSocketKeepAliveIdleSecs: 5,
+    egressSocketKeepAliveIntervalSecs: 1,
+    egressSocketKeepAliveCount: 3,
+    egressSocketUserTimeoutMillis: 5000,
+};
+
 const st = new ShardingTest({
     shards: 2,
     mongos: 1,
@@ -45,9 +68,9 @@ const st = new ShardingTest({
     config: 3,
     other: {
         enableBalancer: false,
-        rsOptions: {setParameter: legacyMigrationParams},
-        configOptions: {setParameter: legacyMigrationParams},
-        mongosOptions: {setParameter: legacyMigrationParams},
+        rsOptions: {setParameter: {...legacyMigrationParams, ...socketHeartbeatParams}},
+        configOptions: {setParameter: {...legacyMigrationParams, ...socketHeartbeatParams}},
+        mongosOptions: {setParameter: {...legacyMigrationParams, ...socketHeartbeatParams}},
     },
 });
 

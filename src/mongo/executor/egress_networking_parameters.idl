@@ -25,6 +25,23 @@ server_parameters:
         default: 100
         redact: false
 
+    egressCommandHeartbeatIntervalMS:
+        description: >-
+            While a remote command is in flight, periodically send a 'hello' heartbeat probe to
+            the target host over a separate pooled connection (the connection carrying the
+            command cannot multiplex a second request). If a probe fails to produce a response
+            within this interval, the in-flight command is canceled with a retryable network
+            error so it can be retargeted, e.g. to a newly elected primary, instead of waiting
+            indefinitely for a reply that will never arrive (SERVER-120334). Probes succeed on
+            healthy hosts even while a legitimately long command is running, so such commands
+            are not affected. 0 disables heartbeat probes.
+        set_at: [startup, runtime]
+        cpp_vartype: Atomic<int>
+        cpp_varname: gEgressCommandHeartbeatIntervalMS
+        default: 0
+        validator: {gte: 0}
+        redact: false
+
     maxTimeMsLocalBufferTimeMillis:
         description: >-
             The buffer (in milliseconds) to add to the local timeouts when forwarding requests to
