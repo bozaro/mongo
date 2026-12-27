@@ -165,6 +165,28 @@ TEST_F(OnServerHeartbeatFailureEventTest, PublishesHeartbeatResponseTimeoutButNo
     EXPECT_THAT(_connectionManager->unreachableHosts, ElementsAre(kHost));
 }
 
+TEST_F(OnServerHeartbeatFailureEventTest, PingResponseTimeoutImmediatelyMarksSecondaryUnknown) {
+    auto* listener = static_cast<sdam::TopologyListener*>(_monitor.get());
+    listener->onServerPingFailedEvent(kHost, {ErrorCodes::NetworkTimeout, "no ping reply"});
+
+    // After a blackhole, subsequent pings can time out waiting for a connection. They
+    // cannot confirm the failure of the ping that was already sent.
+    ASSERT_EQUALS(sdam::ServerType::kUnknown, getServerType(kHost));
+    EXPECT_THAT(_connectionManager->unreachableHosts, ElementsAre(kHost));
+
+    listener->onServerPingFailedEvent(
+        kHost, {ErrorCodes::PooledConnectionAcquisitionExceededTimeLimit, "pool busy"});
+    EXPECT_THAT(_connectionManager->unreachableHosts, ElementsAre(kHost));
+}
+
+TEST_F(OnServerHeartbeatFailureEventTest, PingCheckoutTimeoutDoesNotInvalidateSecondary) {
+    static_cast<sdam::TopologyListener*>(_monitor.get())
+        ->onServerPingFailedEvent(
+            kHost, {ErrorCodes::PooledConnectionAcquisitionExceededTimeLimit, "pool busy"});
+    ASSERT_EQUALS(sdam::ServerType::kRSSecondary, getServerType(kHost));
+    EXPECT_THAT(_connectionManager->unreachableHosts, IsEmpty());
+}
+
 TEST_F(OnServerHeartbeatFailureEventTest, PingCanConfirmHeartbeatFailure) {
     triggerHeartbeatFailure({ErrorCodes::NetworkTimeout, "no heartbeat reply"}, kHost, BSONObj());
     EXPECT_THAT(_connectionManager->unreachableHosts, IsEmpty());
