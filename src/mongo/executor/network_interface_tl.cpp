@@ -811,9 +811,10 @@ void NetworkInterfaceTL::onHostUnreachable(const HostAndPort& target) {
         }
     }
 
+    // Include commands queued for a connection: otherwise they may wait for TCP connect
+    // to time out even after SDAM has marked the target unknown.
     std::erase_if(affected, [&target](const auto& cmd) {
-        return cmd->request.target != target || !cmd->isSentToRemote.load() ||
-            cmd->request.fireAndForget ||
+        return cmd->request.target != target || cmd->request.fireAndForget ||
             cmd->request.cmdObj.firstElementFieldNameStringData() == "_killOperations";
     });
 
@@ -920,6 +921,14 @@ ExecutorFuture<RemoteCommandResponse> NetworkInterfaceTL::CommandStateBase::send
         [](const BSONObj& data) { sleepmillis(data["delayMs"].safeNumberLong()); });
     networkInterfaceHangCommandsAfterAcquireConn.pauseWhileSet();
 
+    // Checkout may have won the race with cancellation. No bytes have been sent yet.
+    if (cancelSource.token().isCanceled()) {
+        releaseClientHandle(Status::OK());
+        return Future<RemoteCommandResponse>::makeReady(handleClientAcquisitionError(
+                   Status(ErrorCodes::CallbackCanceled, "Canceled before sending remote command")))
+            .thenRunOn(makeGuaranteedExecutor());
+    }
+
     if (interface->_svcCtx && requestToSend.deadline != RemoteCommandRequest::kNoDeadline &&
         WireSpec::getWireSpec(interface->_svcCtx).isInternalClient()) {
         auto now = interface->now();
@@ -990,6 +999,13 @@ ExecutorFuture<RemoteCommandResponse> NetworkInterfaceTL::CommandStateBase::send
 }
 
 Status NetworkInterfaceTL::CommandStateBase::handleClientAcquisitionError(Status status) {
+    // The pool reports CallbackCanceled for every canceled checkout. Preserve the retryable
+    // NetworkTimeout from onHostUnreachable without reclassifying it as a checkout timeout.
+    if (status == ErrorCodes::CallbackCanceled) {
+        std::lock_guard lock(cancelMutex);
+        return cancelStatus.isOK() ? status : cancelStatus;
+    }
+
     if (!ErrorCodes::isExceededTimeLimitError(status)) {
         return status;
     }

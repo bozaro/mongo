@@ -307,6 +307,7 @@ public:
     void testCancelRemotely();
     void testCancelRemotelyTimedOut();
     void testCancelBeforeConnection();
+    void testHostUnreachableDuringConnectionAcquisition();
     void testLateCancel();
     void testConnectionErrorDropsSingleConnection();
     void testTimeoutDuringConnectionHandshake();
@@ -587,6 +588,25 @@ TEST_WITH_AND_WITHOUT_BATON_F(NetworkInterfaceTest, CancelBeforeConnection) {
     ASSERT_EQ(ErrorCodes::CallbackCanceled, result.status);
     ASSERT(result.elapsed);
     assertNumOps({.canceled = 1u, .timedOut = 0u, .failed = 0u, .succeeded = 0u});
+}
+
+TEST_WITH_AND_WITHOUT_BATON_F(NetworkInterfaceTest,
+                             HostUnreachableDuringConnectionAcquisition) {
+    SKIP_ON_GRPC("ConnectionPool-specific failpoint");
+
+    FailPointEnableBlock fpb("connectionPoolDoesNotFulfillRequests");
+    auto request = makeTestCommand(kMaxWait, makeEchoCmdObj());
+    request.timeoutCode = ErrorCodes::MaxTimeMSExpired;
+    auto deferred = runCommand(makeCallbackHandle(), request);
+    fpb->waitForTimesEntered(interruptible(), fpb.initialTimesEntered() + 1);
+
+    auto& manager = EgressConnectionCloserManager::get(getGlobalServiceContext());
+    manager.onHostUnreachable(request.target);
+
+    const auto response = deferred.get(interruptible());
+    ASSERT_EQ(response.status, ErrorCodes::NetworkTimeout);
+    ASSERT_EQ(response.target, request.target);
+    ASSERT_EQ(net().getCounters().sent, 0);
 }
 
 TEST_WITH_AND_WITHOUT_BATON_F(NetworkInterfaceTest, LateCancel) {
