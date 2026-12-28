@@ -46,7 +46,7 @@ describe("Priority takeover during writes", function () {
                 writeConcern: {w: 2},
             }));
             pause.off();
-            checkLog.containsJson(primary, 962662, {});
+            checkLog.containsJson(primary, 12016002, {});
             assert.eq(originalTerm, status().term);
             assert.eq(ReplSetTest.State.PRIMARY, status().myState);
         } finally {

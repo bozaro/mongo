@@ -3298,6 +3298,7 @@ void ReplicationCoordinatorImpl::stepDown(OperationContext* opCtx,
         });
 
         if (takeover) {
+            LOGV2(12016002, "Waiting for the priority handoff candidate to catch up");
             uassert(ErrorCodes::ExceededTimeLimit,
                     "Priority handoff candidate did not catch up",
                     opCtx->waitForConditionOrInterruptUntil(

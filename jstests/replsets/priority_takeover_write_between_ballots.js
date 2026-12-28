@@ -78,7 +78,7 @@ describe("Write between priority takeover ballots", function () {
                 reason: /candidate's data is staler than mine/,
             };
             const hasStaleVote = () => checkLog.checkContainsOnceJson(candidate, 51799, staleVote);
-            assert.soon(() => hasStaleVote() || checkLog.checkContainsOnceJson(primary, 962662, {}));
+            assert.soon(() => hasStaleVote() || checkLog.checkContainsOnceJson(primary, 12016002, {}));
             if (hasStaleVote()) {
                 checkLog.containsJson(candidate, 21444, {newTerm: electionTerm});
                 checkLog.containsJson(candidate, 21448, {});

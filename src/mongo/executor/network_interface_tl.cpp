@@ -1022,16 +1022,13 @@ void NetworkInterfaceTL::RequestManager::trySend(
                     "target"_attr = request.target);
     }
 
+    bool sendToRemote;
     {
         stdx::lock_guard<Latch> lk(mutex);
-        if (!isLocked && !cmdState->promiseFulfilling.load()) {
-            requests[currentSentIdx].sentToRemote = true;
-        } else {
-            // Return the unused connection after releasing the request manager's lock.
-            currentSentIdx = requests.size();
-        }
+        sendToRemote = !isLocked && !cmdState->promiseFulfilling.load();
+        requests[currentSentIdx].sentToRemote = sendToRemote;
     }
-    if (currentSentIdx == requests.size()) {
+    if (!sendToRemote) {
         requestState->returnConnection(Status::OK());
         return;
     }
