@@ -493,15 +493,18 @@ SemiFuture<ConnectionPool::ConnectionHandle> NetworkInterfaceTL::CommandStateBas
 
 void NetworkInterfaceTL::CommandStateBase::setTimer(std::shared_ptr<RequestState> requestState) {
     auto timerDeadline = deadline;
+    if (timerDeadline != RemoteCommandRequest::kNoDeadline) {
+        timerDeadline += localTimeoutBuffer;
+    }
 
     triggerSendRequestNetworkTimeout.executeIf(
         [&](const BSONObj& data) {
             LOGV2(6496503,
                   "triggerSendRequestNetworkTimeout failpoint enabled, timing out request",
                   "request"_attr = requestOnAny.cmdObj.toString());
-            // Sleep to make sure the elapsed wait time for connection timeout is > 1 millisecond.
-            sleepmillis(100);
+            // Force an expired timer without the local buffer, as in the original failpoint.
             timerDeadline = interface->now();
+            sleepmillis(100);
         },
         [&](const BSONObj& data) {
             return data["collectionNS"].valueStringData() ==
@@ -516,7 +519,6 @@ void NetworkInterfaceTL::CommandStateBase::setTimer(std::shared_ptr<RequestState
         requestOnAny.timeoutCode.get_value_or(ErrorCodes::NetworkInterfaceExceededTimeLimit);
 
     // TODO reform with SERVER-41459
-    timerDeadline += localTimeoutBuffer;
     timer->waitUntil(timerDeadline, baton)
         .getAsync([this, anchor = shared_from_this(), timeoutCode, requestState, timerDeadline](
                       Status status) {
